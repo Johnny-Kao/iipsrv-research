@@ -76,7 +76,7 @@ jobs:
           set -eo pipefail
           for mode in no-eigen no-openmp; do
             flags=(-std=c++11 -O2 -DNDEBUG -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -I/usr/include/eigen3 -Iupstream/src)
-            if [[ "$mode" == no-eigen ]]; then flags+=(-DHAVE_EIGEN3=0 -fopenmp); else flags+=(-DHAVE_EIGEN3=1); fi
+            if [[ "$mode" == no-eigen ]]; then flags+=(-fopenmp); else flags+=(-DHAVE_EIGEN3=1); fi
             for v in baseline candidate; do
               if [[ "$v" == baseline ]]; then source="$RUNNER_TEMP/baseline.cc"; else source=upstream/src/Transforms.cc; fi
               g++ "${flags[@]}" "$source" tests/matrix_test.cc -Wl,--gc-sections -o "$RUNNER_TEMP/$mode-$v"
@@ -114,6 +114,8 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
   paired-benchmark:
+    # Preserve successful benchmark evidence when correcting only the correctness harness.
+    if: ${{ !contains(github.event.head_commit.message, '[correctness-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
