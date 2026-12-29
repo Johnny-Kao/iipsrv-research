@@ -1,0 +1,66 @@
+name: Gamma scheduling follow-up
+on:
+  push:
+    branches: [research/gamma-special-powers]
+    paths: ['.github/workflows/gamma-scheduling.yml','research-followup/**']
+permissions:
+  contents: read
+env:
+  UPSTREAM: 071332ba8d3bd743a3bb3e8fc483510d55949390
+jobs:
+  scheduling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ${{ env.UPSTREAM }}
+          path: upstream
+          persist-credentials: false
+      - name: Verify base and derive isolated scheduling variants
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM"
+          test "$(git -C upstream hash-object src/Transforms.cc)" = b8e6fdf5df56909e16d614b6add9c8b14a9f6c9f
+          mkdir results
+          cp upstream/src/Transforms.cc results/base.cc
+          git -C upstream apply --check "$PWD/gamma-special-powers.patch"
+          git -C upstream apply "$PWD/gamma-special-powers.patch"
+          cp upstream/src/Transforms.cc results/pixel.cc
+          python3 research-followup/prepare.py results
+          sha256sum results/*.cc | tee results/source-sha256.txt
+      - name: Capture runner environment
+        run: |
+          { date -u; uname -a; g++ --version; lscpu; nproc; free -m; grep Cpus_allowed_list /proc/self/status; cat /sys/fs/cgroup/cpu.max || true; cat /sys/fs/cgroup/memory.max || true; } | tee results/environment.txt
+      - name: Build and compare numerical oracle
+        run: |
+          set -euxo pipefail
+          flags=(-std=c++11 -O2 -fopenmp -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -Iupstream/src)
+          for v in base pixel sample always; do
+            g++ "${flags[@]}" -c "results/$v.cc" -o "results/$v.o"
+            g++ "${flags[@]}" tests/followup/edge.cc "results/$v.o" -Wl,--gc-sections -o "results/$v"
+            OMP_NUM_THREADS=4 "results/$v" > "results/$v.correct.csv"
+          done
+          cmp results/pixel.correct.csv results/sample.correct.csv
+          cmp results/pixel.correct.csv results/always.correct.csv
+          cp results/pixel.correct.csv results/helper.correct.csv
+          python3 tests/validate.py results
+      - name: Balanced A A and A B scheduling matrix
+        run: |
+          set -eo pipefail
+          python3 research-followup/matrix.py results | tee results/benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gamma-scheduling-evidence
+          path: |
+            results/*.csv
+            results/*.json
+            results/*.txt
+            results/*.patch
+            results/*.log
+          retention-days: 14
