@@ -1,0 +1,156 @@
+name: Eigen PCA research on current upstream
+on:
+  push:
+    branches: [research/eigen-pca-acceleration]
+    paths: ['.github/workflows/eigen-pca.yml', 'pca-eigen.patch', 'tests/**']
+permissions:
+  contents: read
+env:
+  UPSTREAM: cee78dd034d6ffbd5e2e49a311b223c2a52997cf
+jobs:
+  correctness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ${{ env.UPSTREAM }}
+          path: upstream
+          persist-credentials: false
+      - name: Verify supplied patch against current upstream
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM"
+          test "$(git -C upstream hash-object src/Transforms.cc)" = b16a8b9b157e68803d86de23bc0fa0a450aa25c7
+          git -C upstream apply --check "$PWD/pca-eigen.patch"
+          cp upstream/src/Transforms.cc "$RUNNER_TEMP/baseline.cc"
+      - name: Install native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev python3-numpy python3-tifffile
+          g++ --version
+          pkg-config --modversion eigen3
+      - name: Full baseline build and upstream check
+        run: |
+          set -eo pipefail
+          cd upstream
+          ./autogen.sh
+          ./configure | tee "$RUNNER_TEMP/configure.txt"
+          grep -Eq 'Eigen[[:space:]]*:[[:space:]]*true' "$RUNNER_TEMP/configure.txt"
+          make -j2
+          timeout 120s make check </dev/null
+          cp src/iipsrv.fcgi "$RUNNER_TEMP/server-baseline"
+      - name: Build exact candidate and upstream check
+        run: |
+          set -eux
+          git -C upstream apply "$PWD/pca-eigen.patch"
+          git -C upstream diff --check
+          test "$(git -C upstream diff --name-only)" = src/Transforms.cc
+          echo '7fd15d14439b55426c95edd3214ca1bd9fddcc76a4fbe6a79dd68f7c06b5a98c  upstream/src/Transforms.cc' | sha256sum -c -
+          cd upstream
+          make -j2
+          timeout 120s make check </dev/null
+          cp src/iipsrv.fcgi "$RUNNER_TEMP/server-candidate"
+      - name: Full oracle, allocation recovery, eigensolver control
+        run: |
+          set -eo pipefail
+          flags=(-std=c++11 -O3 -DNDEBUG -DHAVE_EIGEN3=1 -DHAVE_ISFINITE=1 -fopenmp -ffunction-sections -fdata-sections -I/usr/include/eigen3 -Iupstream/src)
+          g++ "${flags[@]}" -c upstream/src/Transforms.cc -o "$RUNNER_TEMP/candidate.o"
+          g++ "${flags[@]}" -c "$RUNNER_TEMP/baseline.cc" -o "$RUNNER_TEMP/baseline.o"
+          g++ "${flags[@]}" tests/contracts_test.cc "$RUNNER_TEMP/candidate.o" -Wl,--gc-sections -o "$RUNNER_TEMP/contracts"
+          OMP_NUM_THREADS=4 "$RUNNER_TEMP/contracts" | tee "$RUNNER_TEMP/contracts.log"
+          g++ "${flags[@]}" -DINJECT_MALLOC tests/contracts_test.cc "$RUNNER_TEMP/candidate.o" -Wl,--gc-sections -Wl,--wrap=malloc -o "$RUNNER_TEMP/fault"
+          for n in 1 4; do OMP_NUM_THREADS=$n "$RUNNER_TEMP/fault"; done | tee "$RUNNER_TEMP/fault.log"
+          for v in baseline candidate; do
+            g++ "${flags[@]}" tests/solver_test.cc "$RUNNER_TEMP/$v.o" -Wl,--gc-sections -o "$RUNNER_TEMP/solver-$v"
+            OMP_NUM_THREADS=1 "$RUNNER_TEMP/solver-$v" | tee "$RUNNER_TEMP/solver-$v.csv"
+            cut -d, -f1,2 "$RUNNER_TEMP/solver-$v.csv" > "$RUNNER_TEMP/solver-$v.hash"
+          done
+          cmp "$RUNNER_TEMP/solver-baseline.hash" "$RUNNER_TEMP/solver-candidate.hash"
+      - name: No-Eigen and no-OpenMP compatibility
+        run: |
+          set -eo pipefail
+          for mode in no-eigen no-openmp; do
+            flags=(-std=c++11 -O2 -DNDEBUG -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -I/usr/include/eigen3 -Iupstream/src)
+            if [[ "$mode" == no-eigen ]]; then flags+=(-DHAVE_EIGEN3=0 -fopenmp); else flags+=(-DHAVE_EIGEN3=1); fi
+            for v in baseline candidate; do
+              if [[ "$v" == baseline ]]; then source="$RUNNER_TEMP/baseline.cc"; else source=upstream/src/Transforms.cc; fi
+              g++ "${flags[@]}" "$source" tests/matrix_test.cc -Wl,--gc-sections -o "$RUNNER_TEMP/$mode-$v"
+              OMP_NUM_THREADS=1 "$RUNNER_TEMP/$mode-$v" 32 257 256 | tee "$RUNNER_TEMP/$mode-$v.csv"
+            done
+            if [[ "$mode" == no-eigen ]]; then
+              test "$(cut -d, -f4 "$RUNNER_TEMP/$mode-baseline.csv")" = "$(cut -d, -f4 "$RUNNER_TEMP/$mode-candidate.csv")"
+            else
+              python - "$RUNNER_TEMP/$mode-candidate.csv" <<'PY'
+          import sys
+          assert float(open(sys.argv[1]).read().split(',')[5]) <= 1.1920928955078125e-7
+          PY
+            fi
+          done
+      - name: Actual FastCGI image response controls
+        run: |
+          set -eo pipefail
+          cd "$RUNNER_TEMP"
+          /usr/bin/python3 "$GITHUB_WORKSPACE/tests/smoke_fcgi.py" | tee smoke.log
+      - name: Sanitized full oracle
+        run: |
+          set -eo pipefail
+          flags=(-std=c++11 -O1 -g0 -DHAVE_EIGEN3=1 -DHAVE_ISFINITE=1 -fopenmp -ffunction-sections -fdata-sections -I/usr/include/eigen3 -Iupstream/src -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+          g++ "${flags[@]}" upstream/src/Transforms.cc tests/contracts_test.cc -Wl,--gc-sections -no-pie -o "$RUNNER_TEMP/contracts-san"
+          OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/contracts-san" | tee "$RUNNER_TEMP/sanitized.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pca-correctness
+          path: |
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/*.csv
+            ${{ runner.temp }}/configure.txt
+            upstream/src/test-suite.log
+          retention-days: 14
+          if-no-files-found: ignore
+  paired-benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ${{ env.UPSTREAM }}
+          path: upstream
+          persist-credentials: false
+      - name: Prepare and build paired binaries
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM"
+          test "$(git -C upstream hash-object src/Transforms.cc)" = b16a8b9b157e68803d86de23bc0fa0a450aa25c7
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y g++ pkg-config libeigen3-dev
+          flags=(-std=c++11 -O3 -DNDEBUG -DHAVE_EIGEN3=1 -DHAVE_ISFINITE=1 -fopenmp -ffunction-sections -fdata-sections -I/usr/include/eigen3 -Iupstream/src)
+          g++ "${flags[@]}" upstream/src/Transforms.cc tests/matrix_test.cc -Wl,--gc-sections -o baseline
+          git -C upstream apply "$PWD/pca-eigen.patch"
+          echo '7fd15d14439b55426c95edd3214ca1bd9fddcc76a4fbe6a79dd68f7c06b5a98c  upstream/src/Transforms.cc' | sha256sum -c -
+          g++ "${flags[@]}" upstream/src/Transforms.cc tests/matrix_test.cc -Wl,--gc-sections -o candidate
+      - name: Capture environment and run paired decision batch
+        run: |
+          set -eo pipefail
+          { uname -a; g++ --version; pkg-config --modversion eigen3; lscpu; nproc; free -m; cat /proc/self/status | grep Cpus_allowed_list; cat /sys/fs/cgroup/cpu.max || true; cat /sys/fs/cgroup/memory.max || true; } | tee environment.txt
+          python3 tests/decision_matrix.py | tee benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pca-paired-raw-results
+          path: |
+            matrix.csv
+            summary.json
+            benchmark.log
+            environment.txt
+          retention-days: 14
+          if-no-files-found: ignore

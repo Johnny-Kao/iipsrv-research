@@ -1,0 +1,71 @@
+--- a/src/Transforms.cc
++++ b/src/Transforms.cc
+@@ -28,6 +28,9 @@
+ #include "Transforms_Resample.h"
+ 
+ #if HAVE_EIGEN3
++#include <exception>
++// Use the server's existing OpenMP loops rather than nested Eigen threads.
++#define EIGEN_DONT_PARALLELIZE
+ #include <Eigen/Dense>
+ #include <Eigen/Eigenvalues>
+ #endif
+@@ -1940,13 +1943,57 @@
+   // Using 2.75-sigma scaling (k=2.75) to map [-2.75*sigma, +2.75*sigma] to [0.0, 1.0]
+   // (2.75 equates to approximately 0.6% percentile clipping - 0.3% at each low/high extremity)
+   const float k_sigma = 2.75f;
++  const float min_lambda = 1e-6f;
++
++#if HAVE_EIGEN3
++  // Batch large multispectral regions, keeping the historical path for small images.
++  const uint64_t pixels = (uint64_t) in.width * in.height;
++  if( channels >= 32 && pixels > PARALLEL_THRESHOLD ){
++    const Eigen::Index block = 256;
++    const Eigen::Map<const Eigen::VectorXf> mu( mean.data(), channels );
++    Eigen::MatrixXd projection( channels, channels );
++    for( int j = 0; j < channels; j++ ){
++      const int idx = order[j];
++      const double lambda = values[idx];
++      const double scale = (lambda > min_lambda) ? (1.0 / (2.0 * k_sigma * sqrt(lambda))) : 0.0;
++      const Eigen::Map<const Eigen::VectorXf> v( vectors.data() + (uint64_t)idx * channels, channels );
++      projection.row(j) = v.cast<double>().transpose() * scale;
++    }
++
++    float *data = (float*) in.data;
++    std::exception_ptr error;
++#pragma omp parallel for
++    for( uint64_t n = 0; n < pixels; n += block ){
++      try{
++        const Eigen::Index count = std::min<uint64_t>( block, pixels - n );
++        Eigen::Map<Eigen::MatrixXf> tile( data + n * channels, channels, count );
++        const Eigen::MatrixXd centered = tile.cast<double>().colwise() - mu.cast<double>();
++        Eigen::MatrixXd out( channels, count );
++        out.noalias() = projection * centered;
++        out.array() += 0.5;
++        for( Eigen::Index i = 0; i < out.size(); i++ ){
++          const double v = out.data()[i];
++          tile.data()[i] = (v < 0.0) ? 0.0f : (v > 1.0 ? 1.0f : (float)v);
++        }
++      }
++      catch(...){
++#pragma omp critical(iip_pca_error)
++        {
++          if( !error ) error = std::current_exception();
++        }
++      }
++    }
++    if( error ) std::rethrow_exception( error );
++    return;
++  }
++#endif
+   vector<float> P( (uint64_t) channels * channels, 0.0f );
+   vector<float> bias( channels, 0.0f );
+ 
+   for( int j = 0; j < channels; j++ ){
+     int vec_idx = order[j];
+     float lambda = values[vec_idx];
+-    float scale = (lambda > 1e-6f) ? (1.0f / (2.0f * k_sigma * sqrtf(lambda))) : 0.0f;
++    float scale = (lambda > min_lambda) ? (1.0f / (2.0f * k_sigma * sqrtf(lambda))) : 0.0f;
+ 
+     float dot_mean = 0.0f;
+     for( int i = 0; i < channels; i++ ){
