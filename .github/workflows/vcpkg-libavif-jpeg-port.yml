@@ -1,0 +1,156 @@
+name: Validate vcpkg libavif JPEG port fix
+on:
+  push:
+    branches: [research/vcpkg-libavif-jpeg-port]
+    paths:
+      - '.github/workflows/vcpkg-libavif-jpeg-port.yml'
+      - 'research/vcpkg-libavif/libavif-jpeg.patch'
+permissions:
+  contents: read
+jobs:
+  port:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: baseline
+            triplet: x64-windows
+          - case: patched-shared
+            triplet: x64-windows
+          - case: patched-static
+            triplet: x64-windows-static
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      CASE: ${{ matrix.case }}
+      TRIPLET: ${{ matrix.triplet }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 7bb3f12895112cfcffa4c6a723a096d669e25573
+          path: registry
+          persist-credentials: false
+      - name: Verify base and apply candidate
+        shell: pwsh
+        working-directory: registry
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git rev-parse HEAD
+          $manifest = Get-Content ports/libavif/vcpkg.json -Raw | ConvertFrom-Json
+          if ($manifest.'version-semver' -ne '1.4.2' -or $manifest.'port-version' -ne 1) { throw 'Unexpected base manifest' }
+          git apply --check ../research/vcpkg-libavif/libavif-jpeg.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
+          if ($env:CASE -ne 'baseline') {
+            git apply ../research/vcpkg-libavif/libavif-jpeg.patch
+            if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+            git diff --check
+            if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
+            git diff -- ports/libavif/vcpkg.json
+          }
+      - name: Bootstrap vcpkg
+        shell: pwsh
+        working-directory: registry
+        run: |
+          cmd /d /c "call bootstrap-vcpkg.bat -disableMetrics"
+          if ($LASTEXITCODE -ne 0) { throw 'Bootstrap failed' }
+      - name: Generate and verify version metadata
+        if: matrix.case == 'patched-shared'
+        shell: pwsh
+        working-directory: registry
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git add ports/libavif/vcpkg.json
+          git -c user.name="Validation runner" -c user.email="validation@localhost" commit -m "Apply candidate manifest for local version generation"
+          if ($LASTEXITCODE -ne 0) { throw 'Local commit failed' }
+          $portTree = (git rev-parse HEAD:ports/libavif).Trim()
+          .\vcpkg.exe x-add-version libavif
+          if ($LASTEXITCODE -ne 0) { throw 'Version generation failed' }
+          $entry = (Get-Content versions/l-/libavif.json -Raw | ConvertFrom-Json).versions[0]
+          $baseline = (Get-Content versions/baseline.json -Raw | ConvertFrom-Json).default.libavif
+          if ($entry.'git-tree' -ne $portTree -or $entry.'version-semver' -ne '1.4.2' -or $entry.'port-version' -ne 2 -or $baseline.baseline -ne '1.4.2' -or $baseline.'port-version' -ne 2) { throw 'Version metadata mismatch' }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Version whitespace check failed' }
+          git diff --stat 7bb3f12895112cfcffa4c6a723a096d669e25573
+          git diff 7bb3f12895112cfcffa4c6a723a096d669e25573
+          Write-Host "Verified port tree: $portTree"
+      - name: Resolve and install the port with clean dependencies
+        shell: pwsh
+        working-directory: registry
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = $PWD.Path
+          $target = "libavif[aom]:$env:TRIPLET"
+          .\vcpkg.exe install $target --classic --dry-run
+          if ($LASTEXITCODE -ne 0) { throw 'Install plan failed' }
+          .\vcpkg.exe install $target --classic 2>&1 | Tee-Object -FilePath install.log
+          $status = $LASTEXITCODE
+          Write-Host "Install exit status: $status"
+          if ($env:CASE -eq 'baseline') {
+            if ($status -eq 0) {
+              Write-Warning 'Baseline installation succeeded; investigate before claiming reproduction.'
+            } else {
+              if (-not (Select-String -Path install.log -Pattern 'libjpeg' -Quiet)) { throw 'Baseline failed without libjpeg evidence' }
+              Write-Host 'Baseline failed; inspect libjpeg diagnostic in log.'
+            }
+          } else {
+            if ($status -ne 0) { throw 'Patched install failed' }
+            .\vcpkg.exe list
+            if ($LASTEXITCODE -ne 0) { throw 'Package list failed' }
+            $packages = .\vcpkg.exe list
+            if (-not ($packages -match 'libyuv\[jpeg\]') -or -not ($packages -match 'libjpeg-turbo:')) { throw 'Expected JPEG dependency closure missing' }
+            $prefix = Join-Path $PWD "installed/$env:TRIPLET"
+            if (-not (Test-Path "$prefix/lib/pkgconfig/libjpeg.pc") -or -not (Test-Path "$prefix/lib/pkgconfig/libavif.pc")) { throw 'Expected pkg-config files missing' }
+            $env:PKG_CONFIG_PATH = "$prefix/lib/pkgconfig;$prefix/share/pkgconfig"
+            $env:PKG_CONFIG_LIBDIR = $env:PKG_CONFIG_PATH
+            $pkg = Get-ChildItem downloads/tools -Recurse -File -Include pkgconf.exe,pkg-config.exe | Select-Object -First 1
+            if (-not $pkg) { $pkg = Get-Command pkg-config -ErrorAction Stop }
+            $exe = if ($pkg.FullName) { $pkg.FullName } else { $pkg.Source }
+            if ($env:CASE -eq 'patched-static') { & $exe --static --libs libavif } else { & $exe --libs libavif }
+            if ($LASTEXITCODE -ne 0) { throw 'pkg-config validation failed' }
+          }
+      - name: Build and run a minimal CMake consumer
+        if: matrix.case != 'baseline'
+        shell: pwsh
+        working-directory: registry
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path consumer | Out-Null
+          @'
+          cmake_minimum_required(VERSION 3.20)
+          project(avif_consumer LANGUAGES C CXX)
+          find_package(libavif CONFIG REQUIRED)
+          add_executable(consumer main.c)
+          if(TARGET avif)
+            target_link_libraries(consumer PRIVATE avif)
+          elseif(TARGET avif::avif)
+            target_link_libraries(consumer PRIVATE avif::avif)
+          else()
+            message(FATAL_ERROR "No exported avif target")
+          endif()
+          '@ | Set-Content consumer/CMakeLists.txt
+          @'
+          #include <avif/avif.h>
+          #include <stdio.h>
+          int main(void) { puts(avifVersion()); return 0; }
+          '@ | Set-Content consumer/main.c
+          cmake -S consumer -B consumer/build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$PWD/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$env:TRIPLET"
+          if ($LASTEXITCODE -ne 0) { throw 'Consumer configure failed' }
+          cmake --build consumer/build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'Consumer link failed' }
+          $env:PATH = "$PWD/installed/$env:TRIPLET/bin;$env:PATH"
+          & consumer/build/Release/consumer.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Consumer execution failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: libavif-${{ matrix.case }}
+          path: |
+            registry/install.log
+            registry/ports/libavif/vcpkg.json
+            registry/versions/baseline.json
+            registry/versions/l-/libavif.json
