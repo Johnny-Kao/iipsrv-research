@@ -43,14 +43,22 @@ jobs:
           git rev-parse HEAD
           $manifest = Get-Content ports/libavif/vcpkg.json -Raw | ConvertFrom-Json
           if ($manifest.'version-semver' -ne '1.4.2' -or $manifest.'port-version' -ne 1) { throw 'Unexpected base manifest' }
-          git apply --check ../research/vcpkg-libavif/libavif-jpeg.patch
+          $baseBlob = (git rev-parse :ports/libavif/vcpkg.json).Trim()
+          if ($baseBlob -ne '10925a60bf6248b6cb6fa70dffb2a515768d38e0') { throw 'Unexpected base manifest blob' }
+          $patchPath = Join-Path $env:RUNNER_TEMP 'libavif-jpeg.patch'
+          $patchText = (Get-Content ../research/vcpkg-libavif/libavif-jpeg.patch -Raw).Replace("`r`n", "`n")
+          [IO.File]::WriteAllText($patchPath, $patchText, [Text.UTF8Encoding]::new($false))
+          git apply --cached --check $patchPath
           if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
           if ($env:CASE -ne 'baseline') {
-            git apply ../research/vcpkg-libavif/libavif-jpeg.patch
+            git apply --cached $patchPath
             if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
-            git diff --check
+            if ((git rev-parse :ports/libavif/vcpkg.json).Trim() -ne '8ea9236e3c24260003e14c0d1a0c4e613db0d146') { throw 'Unexpected patched manifest blob' }
+            git checkout-index -f -- ports/libavif/vcpkg.json
+            if ($LASTEXITCODE -ne 0) { throw 'Checkout patched manifest failed' }
+            git diff --cached --check
             if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace check failed' }
-            git diff -- ports/libavif/vcpkg.json
+            git diff --cached -- ports/libavif/vcpkg.json
           }
       - name: Bootstrap vcpkg
         shell: pwsh
