@@ -1,0 +1,69 @@
+name: JPEG scanline contract review
+on:
+  push:
+    branches: [research/jpeg-scanline-downsampling]
+    paths: ['.github/workflows/jpeg-contract-review.yml','jpeg-contract-review/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+jobs:
+  contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin baseline and verify exact candidate patch
+        run: |
+          git init "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --depth 1 https://github.com/ruven/iipsrv.git "$BASE"
+          git -C "$RUNNER_TEMP/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = "$BASE"
+          mkdir -p "$RUNNER_TEMP/verify/src"
+          cp "$RUNNER_TEMP/upstream/src/JPEGImage.cc" "$RUNNER_TEMP/verify/src/"
+          (cd "$RUNNER_TEMP/verify" && patch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/jpeg-scanline/jpeg-scanline.patch")
+          cmp "$RUNNER_TEMP/verify/src/JPEGImage.cc" jpeg-scanline/src/JPEGImage.cc
+      - name: Install native JPEG build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libjpeg-dev
+          g++ --version
+          pkg-config --modversion libjpeg
+      - name: Independent native oracle on exact baseline and candidate
+        run: |
+          set -o pipefail
+          b="$RUNNER_TEMP/upstream"
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          for mode in baseline candidate; do
+            if [[ "$mode" = baseline ]]; then decoder="$b/src/JPEGImage.cc"; else decoder="$GITHUB_WORKSPACE/jpeg-scanline/src/JPEGImage.cc"; fi
+            g++ -std=c++11 -DHAVE_GLOB_H=1 -O2 -I"$b/src" jpeg-contract-review/JPEGImageTest.cc "$decoder" "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$RUNNER_TEMP/$mode"
+            (cd "$RUNNER_TEMP"; "./$mode") 2>&1 | tee "$mode-contract.log"
+            grep -F 'JPEG contract: 84 checks,' "$mode-contract.log"
+          done
+          cmp baseline-contract.log candidate-contract.log
+      - name: Candidate ASan and UBSan contract
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -o pipefail
+          b="$RUNNER_TEMP/upstream"
+          read -ra jpegflags <<< "$(pkg-config --cflags --libs libjpeg)"
+          g++ -std=c++11 -DHAVE_GLOB_H=1 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -I"$b/src" jpeg-contract-review/JPEGImageTest.cc jpeg-scanline/src/JPEGImage.cc "$b/src/IIPImage.cc" "${jpegflags[@]}" -o "$RUNNER_TEMP/contract-san"
+          (cd "$RUNNER_TEMP"; ./contract-san) 2>&1 | tee sanitizer-contract.log
+          cmp candidate-contract.log sanitizer-contract.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jpeg-contract-${{ matrix.os }}
+          path: '*-contract.log'
+          retention-days: 14
+          if-no-files-found: ignore
