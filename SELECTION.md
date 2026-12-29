@@ -1,0 +1,3 @@
+# Gamma scheduling selection
+
+Research selected the always-parallel special exponent variant to retain the original Gamma OpenMP scheduling policy; other map_samples callers retain their default policy. Alternative sample-count and original pixel-count variants and raw evidence are retained in run 52608849673. Selected patch source SHA256 29664ffe151fc4823c6cd6037495cd1df4c0cc38bba9ee98448e2679b8adfe1b. Full native verification is separate. No upstream submission.

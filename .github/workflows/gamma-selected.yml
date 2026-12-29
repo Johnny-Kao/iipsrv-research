@@ -1,0 +1,111 @@
+name: Gamma selected scheduling validation
+on:
+  push:
+    branches: [research/gamma-special-powers]
+    paths: ['.github/workflows/gamma-selected.yml', 'gamma-special-powers-selected.patch', 'tests/**']
+permissions:
+  contents: read
+env:
+  UPSTREAM: 071332ba8d3bd743a3bb3e8fc483510d55949390
+jobs:
+  validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ${{ env.UPSTREAM }}
+          path: upstream
+          persist-credentials: false
+      - name: Verify precise upstream and patch
+        run: |
+          set -eux
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM"
+          test "$(git -C upstream hash-object src/Transforms.cc)" = b8e6fdf5df56909e16d614b6add9c8b14a9f6c9f
+          git -C upstream apply --check "$PWD/gamma-special-powers-selected.patch"
+          cp upstream/src/Transforms.cc "$RUNNER_TEMP/baseline.cc"
+      - name: Install native dependencies and record environment
+        run: |
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get -o Acquire::Retries=2 install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev python3-numpy python3-tifffile python3-pil python3-psutil
+          { date -u; uname -a; g++ --version; lscpu; nproc; free -m; grep Cpus_allowed_list /proc/self/status; cat /sys/fs/cgroup/cpu.max || true; cat /sys/fs/cgroup/memory.max || true; } | tee tests/environment.txt
+      - name: Full baseline native build and check
+        run: |
+          set -eo pipefail
+          cd upstream
+          ./autogen.sh
+          ./configure | tee ../tests/configure.txt
+          make -j2
+          timeout 120s make check </dev/null | tee ../tests/base-check.log
+          cp src/iipsrv.fcgi ../tests/server-base
+      - name: Full candidate native build and check
+        run: |
+          set -euxo pipefail
+          git -C upstream apply "$PWD/gamma-special-powers-selected.patch"
+          git -C upstream diff --check
+          test "$(git -C upstream diff --name-only)" = src/Transforms.cc
+          git -C upstream diff --stat
+          sha256sum "$RUNNER_TEMP/baseline.cc" upstream/src/Transforms.cc | tee tests/source-sha256.txt
+          echo '29664ffe151fc4823c6cd6037495cd1df4c0cc38bba9ee98448e2679b8adfe1b  upstream/src/Transforms.cc' | sha256sum -c -
+          cd upstream
+          make -j2
+          timeout 120s make check </dev/null | tee ../tests/helper-check.log
+          cp src/iipsrv.fcgi ../tests/server-helper
+      - name: Numerical oracle, untouched controls, in-place contract and fenv
+        run: |
+          set -euxo pipefail
+          flags=(-std=c++11 -O2 -fopenmp -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -Iupstream/src)
+          for v in base helper; do
+            src="$RUNNER_TEMP/baseline.cc"; if [[ "$v" == helper ]]; then src=upstream/src/Transforms.cc; fi
+            g++ "${flags[@]}" -c "$src" -o "$RUNNER_TEMP/$v.o"
+            for pair in "test.cc:$v" "resource.cc:res-$v" "fenv_test.cc:fenv-$v" "followup/edge.cc:followup/$v"; do
+              g++ "${flags[@]}" "tests/${pair%%:*}" "$RUNNER_TEMP/$v.o" -Wl,--gc-sections -o "tests/${pair#*:}"
+            done
+            OMP_NUM_THREADS=4 "tests/$v" > "tests/$v.correct.csv"
+            OMP_NUM_THREADS=1 "tests/fenv-$v" > "tests/fenv-$v.csv"
+          done
+          python3 tests/validate.py tests
+          cat tests/{base,helper}.correct.csv tests/fenv-{base,helper}.csv
+      - name: ASan UBSan and no-OpenMP numerical contract
+        run: |
+          set -euxo pipefail
+          flags=(-std=c++11 -O1 -g0 -DHAVE_ISFINITE=1 -ffunction-sections -fdata-sections -Iupstream/src)
+          g++ "${flags[@]}" -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie upstream/src/Transforms.cc tests/test.cc -Wl,--gc-sections -no-pie -o "$RUNNER_TEMP/gamma-san"
+          OMP_NUM_THREADS=4 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/gamma-san" > tests/sanitized.csv
+          cmp tests/helper.correct.csv tests/sanitized.csv
+          for v in base helper; do
+            src="$RUNNER_TEMP/baseline.cc"; if [[ "$v" == helper ]]; then src=upstream/src/Transforms.cc; fi
+            g++ "${flags[@]}" "$src" tests/test.cc -Wl,--gc-sections -o "$RUNNER_TEMP/noomp-$v"
+            "$RUNNER_TEMP/noomp-$v" > "tests/noomp-$v.csv"
+          done
+          cmp tests/base.correct.csv tests/noomp-base.csv
+          cmp tests/helper.correct.csv tests/noomp-helper.csv
+      - name: FastCGI paired decoded output and independent oracle
+        run: |
+          set -eo pipefail
+          /usr/bin/python3 tests/server_test.py | tee tests/server.log
+      - name: Paired resource and representative end-to-end measurements
+        run: |
+          set -eo pipefail
+          for t in 1 4; do
+            /usr/bin/python3 tests/resbench.py 1024 "$t"
+            /usr/bin/python3 tests/server_bench.py "$t"
+          done
+          /usr/bin/python3 tests/followup/edge_run.py
+          python3 tests/summary.py | tee tests/benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gamma-research-evidence
+          path: |
+            tests/*.csv
+            tests/*.log
+            tests/*.txt
+            tests/summary.json
+            tests/followup/edge_results.csv
+          retention-days: 14
+          if-no-files-found: ignore
