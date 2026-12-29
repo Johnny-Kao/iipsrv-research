@@ -1,0 +1,45 @@
+name: JPEG scanline research T1
+on:
+  push:
+    branches: [research/jpeg-scanline-downsampling]
+    paths: ['.github/workflows/jpeg-scanline-t1.yml', 'jpeg-scanline/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+jobs:
+  jpeg-research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch exact upstream baseline
+        run: |
+          git init "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --depth 1 https://github.com/ruven/iipsrv.git "$BASE"
+          git -C "$RUNNER_TEMP/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = "$BASE"
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD:src/JPEGImage.cc)" = 08ed59d87e0df54390d6fdad841f6679fec25908
+          git -C "$RUNNER_TEMP/upstream" status --short
+      - name: Prepare dependencies and record environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ pkg-config libjpeg-dev python3-numpy python3-pil time
+          pkg-config --modversion libjpeg
+          g++ --version
+          uname -a
+          lscpu
+      - name: Exact candidate, valid JPEG differential, sanitizer, allocation recovery and RSS
+        run: |
+          set -o pipefail
+          PATH="/usr/bin:$PATH" bash jpeg-scanline/tests/run.sh "$RUNNER_TEMP/upstream" --benchmark 2>&1 | tee jpeg-t1.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jpeg-t1-evidence
+          path: jpeg-t1.log
+          retention-days: 14
+          if-no-files-found: ignore

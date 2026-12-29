@@ -1,0 +1,5 @@
+# JPEG scanline downsampling (PR02 research)
+
+Exact upstream base: ffcb485caa41dda1676a698362cc7e0dcffc63d8; JPEGImage.cc unchanged from supplied base a3d62b5d. Independent of TIFF SubIFD PR #298. Research only.
+
+Hypothesis: direct scanline sampling reduces the temporary decoded-region buffer to one cropped scanline while preserving output and native scale paths. Falsifiers: differing metadata/hashes, sanitizer failure, allocation-retry failure, no consistent manual-scaling RSS reduction, or an unexpected material native control difference. Valid generated RGB/grayscale/CMYK/progressive/odd-sized images; 92 expected differential cases, 10 targeted sanitizer cases, allocation recovery. ABBA per-process RSS, CPU and elapsed measurements on manual scaling and a native-scale control; no predetermined percentage or CPU/latency claim. Supplied patch/replacement verified identical when applied at exact base. No private handoff, historical logs, or stale-metadata reproducer published; the latter requires separately scoped validation. Full application build, platform matrix and final regression are later gates, not this T1. No Staging/Production approval.
