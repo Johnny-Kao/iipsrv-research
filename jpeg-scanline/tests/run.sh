@@ -17,7 +17,12 @@ mkdir -p "$work/check/src"
 cp "$repo/src/JPEGImage.cc" "$work/check/src/"
 (cd "$work/check" && patch -p1 --fuzz=0 < "$here/jpeg-scanline.patch")
 cmp "$work/check/src/JPEGImage.cc" "$here/src/JPEGImage.cc"
-python3 "$here/tests/generate.py" "$work/images" "${2:-}"
+if [[ ${2:-} == --benchmark ]]; then
+  python3 "$here/tests/generate.py" "$work/images" --large
+  test -s "$work/images/large.jpg"
+else
+  python3 "$here/tests/generate.py" "$work/images"
+fi
 images=("$work/images/"[0-5].jpg)
 compile "$repo/src/JPEGImage.cc" check "$work/old" -O2
 compile "$here/src/JPEGImage.cc" check "$work/new" -O2
