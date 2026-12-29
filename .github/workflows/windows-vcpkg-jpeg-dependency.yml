@@ -1,0 +1,102 @@
+name: Windows vcpkg JPEG dependency validation
+on:
+  push:
+    branches: [research/windows-vcpkg-jpeg-dependency]
+    paths:
+      - '.github/workflows/windows-vcpkg-jpeg-dependency.yml'
+      - 'research/windows-ci/azure-pipelines.yml'
+permissions:
+  contents: read
+jobs:
+  windows-dependencies:
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      VCPKG_BINARY_SOURCES: clear
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: 2d936b0c73f29bed136514e801335c74c2779203
+          path: upstream/vcpkg
+          persist-credentials: false
+      - name: Verify one-token candidate and dependency manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = (Get-Content upstream/.azure-pipelines.yml -Raw).Replace("`r`n", "`n")
+          $candidate = (Get-Content research/windows-ci/azure-pipelines.yml -Raw).Replace("`r`n", "`n")
+          if ($candidate -cne $base.Replace('libavif[aom] libjxl', 'libavif[aom] libyuv[jpeg] libjxl')) { throw 'Unexpected candidate change' }
+          if ($candidate -ceq $base) { throw 'Candidate must change exactly one token' }
+          git -C upstream rev-parse HEAD
+          git -C upstream/vcpkg rev-parse HEAD
+          $avif = Get-Content upstream/vcpkg/ports/libavif/vcpkg.json -Raw | ConvertFrom-Json
+          $yuv = Get-Content upstream/vcpkg/ports/libyuv/vcpkg.json -Raw | ConvertFrom-Json
+          if ($avif.'version-semver' -ne '1.4.2' -or $yuv.version -ne '1989') { throw 'Registry versions differ from investigated failure' }
+          if ($yuv.features.jpeg.dependencies -notcontains 'libjpeg-turbo') { throw 'Expected feature dependency missing' }
+          $avif | ConvertTo-Json -Depth 10
+          $yuv | ConvertTo-Json -Depth 10
+      - name: Bootstrap pinned vcpkg and compare dependency plans
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = Join-Path $PWD 'vcpkg'
+          cmd /d /c "call vcpkg\bootstrap-vcpkg.bat"
+          if ($LASTEXITCODE -ne 0) { throw 'Bootstrap failed' }
+          function Get-InstallArgs($path) {
+            $line = (Select-String -Path $path -SimpleMatch 'call .\vcpkg install ').Line
+            if (-not $line) { throw "Install command not found: $path" }
+            return ($line.Trim() -replace '^call \.\\vcpkg install ', '') -split ' '
+          }
+          $baseArgs = Get-InstallArgs '.azure-pipelines.yml'
+          $candidateArgs = Get-InstallArgs '../research/windows-ci/azure-pipelines.yml'
+          $exe = Join-Path $env:VCPKG_ROOT 'vcpkg.exe'
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg version failed' }
+          Write-Host 'BASELINE PLAN (historical Azure builds establish real failure)'
+          & $exe install @baseArgs --dry-run
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline plan could not be resolved' }
+          Write-Host 'CANDIDATE PLAN'
+          & $exe install @candidateArgs --dry-run
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate plan could not be resolved' }
+      - name: Install complete Windows dependency set
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = Join-Path $PWD 'vcpkg'
+          $exe = Join-Path $env:VCPKG_ROOT 'vcpkg.exe'
+          $line = (Select-String -Path '../research/windows-ci/azure-pipelines.yml' -SimpleMatch 'call .\vcpkg install ').Line
+          $argsForInstall = ($line.Trim() -replace '^call \.\\vcpkg install ', '') -split ' '
+          & $exe integrate install
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg integration failed' }
+          & $exe install @argsForInstall
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          & $exe list
+          if ($LASTEXITCODE -ne 0) { throw 'Installed packages query failed' }
+          if (-not (Test-Path "$env:VCPKG_ROOT/installed/x64-windows/lib/pkgconfig/libjpeg.pc")) { throw 'libjpeg pkg-config file missing' }
+          if (-not (Test-Path "$env:VCPKG_ROOT/installed/x64-windows/lib/pkgconfig/libavif.pc")) { throw 'libavif pkg-config file missing' }
+          Write-Host 'Complete dependency installation PASS'
+      - name: Build original Visual Studio solution
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:VCPKG_ROOT = Join-Path $PWD 'vcpkg'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -format json
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw '64-bit MSBuild missing on hosted Windows runner' }
+          & $msbuild 'windows/Visual Studio 2026/iipsrv-MSVC2026.sln' /m /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw 'MSBuild failed; inspect toolchain/build log' }
+          Write-Host 'Original Windows Release x64 solution build PASS'
