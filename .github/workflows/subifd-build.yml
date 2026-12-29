@@ -1,0 +1,78 @@
+name: SubIFD build and compatibility research
+on:
+  push:
+    branches: [research/subifd-directory-selection]
+    paths: ['candidate.patch', '.github/workflows/subifd-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          path: upstream
+          persist-credentials: false
+      - name: Install upstream CI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config g++ libfcgi-dev libtiff-dev libpng-dev libturbojpeg-dev libjpeg-dev libwebp-dev libavif-dev libjxl-dev libmemcached-dev libopenjp2-7-dev libeigen3-dev
+          pkg-config --modversion libtiff-4
+      - name: Apply exact candidate and configure
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          git -C upstream apply --check "$PWD/candidate.patch"
+          git -C upstream apply "$PWD/candidate.patch"
+          git -C upstream diff --check
+          cd upstream
+          ./autogen.sh
+          ./configure
+      - name: Build full native server
+        working-directory: upstream
+        run: make -j2
+      - name: Upstream startup check
+        working-directory: upstream
+        run: timeout 120s make check </dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-server-logs
+          path: |
+            upstream/config.log
+            upstream/src/test-suite.log
+          retention-days: 14
+          if-no-files-found: ignore
+  older-libtiff-translation-units:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          path: upstream
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libtiff-dev pkg-config
+          pkg-config --modversion libtiff-4
+      - name: Compile touched translation units on old libtiff (not an integrated test)
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          git -C upstream apply --check "$PWD/candidate.patch"
+          read -ra tiff_flags <<< "$(pkg-config --cflags libtiff-4)"
+          compile() {
+            g++ -DVERSION='"1.4"' -std=c++11 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -Iupstream/src "${tiff_flags[@]}" -c upstream/src/TPTImage.cc -o "$RUNNER_TEMP/TPTImage.o"
+            g++ -DVERSION='"1.4"' -std=c++11 -DHAVE_GLOB_H=1 -DHAVE_CHRONO=1 -DHAVE_SYS_TIME_H=1 -DHAVE_TIFF_GPS=1 -Iupstream/src "${tiff_flags[@]}" -c upstream/src/IIPImage.cc -o "$RUNNER_TEMP/IIPImage.o"
+          }
+          compile
+          git -C upstream apply "$PWD/candidate.patch"
+          git -C upstream diff --check
+          compile
+          echo 'Both touched translation units compile in baseline and candidate. Full linking/native replay remains blocked by pre-existing EXIF compatibility with libtiff 4.3.0.'
