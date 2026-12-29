@@ -1,0 +1,69 @@
+name: SubIFD directory selection research
+on:
+  push:
+    branches: [research/subifd-directory-selection]
+    paths: ['candidate.patch', 'tests/**', '.github/workflows/subifd.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tile-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ruven/iipsrv
+          ref: ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          path: upstream
+          persist-credentials: false
+      - name: Install libtiff and report versions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtiff-dev pkg-config g++
+          g++ --version
+          pkg-config --modversion libtiff-4
+      - name: Exact baseline and patch preflight
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = ffcb485caa41dda1676a698362cc7e0dcffc63d8
+          git -C upstream apply --check "$PWD/candidate.patch"
+          git -C upstream worktree add --detach "$RUNNER_TEMP/candidate" HEAD
+          git -C "$RUNNER_TEMP/candidate" apply "$PWD/candidate.patch"
+          git -C "$RUNNER_TEMP/candidate" diff --check
+          git -C "$RUNNER_TEMP/candidate" diff --stat
+      - name: Baseline (ordinary IFD control must pass)
+        run: |
+          set +e
+          bash tests/run.sh baseline upstream > baseline.log 2>&1
+          rc=$?
+          set -e
+          cat baseline.log
+          grep -E '^CONTROL checks=[1-9][0-9]* errors=0$' baseline.log
+          grep -E '^SUBIFD checks=[1-9][0-9]* errors=[0-9]+$' baseline.log
+          if [ "$rc" = 1 ]; then echo 'Expected SubIFD regression reproduced'; elif [ "$rc" = 0 ]; then echo 'No baseline reproduction on this environment'; else exit "$rc"; fi
+      - name: Candidate
+        run: |
+          set -o pipefail
+          bash tests/run.sh candidate "$RUNNER_TEMP/candidate" 2>&1 | tee candidate.log
+          grep -E '^CONTROL checks=[1-9][0-9]* errors=0$' candidate.log
+          grep -E '^SUBIFD checks=[1-9][0-9]* errors=0$' candidate.log
+      - name: Candidate ASan and UBSan
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          set -o pipefail
+          bash tests/run.sh sanitizer "$RUNNER_TEMP/candidate" 2>&1 | tee sanitizer.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: subifd-${{ matrix.os }}
+          path: '*.log'
+          if-no-files-found: ignore
+          retention-days: 14
