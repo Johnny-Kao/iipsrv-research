@@ -1,0 +1,24 @@
+--- a/src/Transforms.cc
++++ b/src/Transforms.cc
+@@ -947,6 +947,21 @@
+   const uint64_t np = (uint64_t) in.width * in.height * in.channels;
+   float* infptr = (float*)in.data;
+ 
++  // Avoid powf() for squares and square roots (preserving positive zero).
++  if( g == 2.0f ){
++    map_samples<float, float>( in, (unsigned char*)in.data, np, []( float v ){
++      const float x = v < 0.0f ? 0.0f : v;
++      return x*x;
++    } );
++    return;
++  }
++  if( g == 0.5f ){
++    map_samples<float, float>( in, (unsigned char*)in.data, np, []( float v ){
++      return v <= 0.0f ? 0.0f : sqrtf(v);
++    } );
++    return;
++  }
++
+   // Loop through our pixels for floating values
+ #if defined(__ICC) || defined(__INTEL_COMPILER)
+ #pragma ivdep

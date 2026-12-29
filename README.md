@@ -1,2 +1,3 @@
-# iipsrv-research
-Independent research and reproducible regression checks for IIPImage
+# Gamma special powers research
+
+Independent research on upstream ruven/iipsrv at 071332ba8d3bd743a3bb3e8fc483510d55949390. The supplied 15-line patch replaces powf for exact 0.5 and 2 with sqrtf and multiplication, preserving in-place storage and unchanged ordinary gamma. Research only; no upstream submission. Numerical reference, boundary inputs, borrowed storage, sanitizer, no-OpenMP, full native baseline/candidate build, FastCGI and paired runtime/CPU/RSS measurements. The hosted Linux shared runner is not dedicated hardware; negative-control timing outside measured baseline range is HOLD, not a code failure. errno may differ at extreme square underflow/overflow. Evidence is produced by Actions; test code is not a proposed upstream change.
