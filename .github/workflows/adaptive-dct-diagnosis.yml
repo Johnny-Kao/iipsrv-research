@@ -1,0 +1,64 @@
+name: Adaptive DCT pixel diagnosis
+on:
+  push:
+    branches: [research/adaptive-dct-pr06]
+    paths: ['.github/workflows/adaptive-dct-diagnosis.yml', 'diagnosis/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: 001ac7b910501cc862e171b543ee9680b9e68bc6
+jobs:
+  validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dependencies and environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool pkg-config libfcgi-dev libtiff-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libavif-dev python3-numpy python3-pil python3-tifffile python3-skimage
+          uname -a
+          lscpu
+          g++ --version
+          pkg-config --modversion libjpeg
+      - name: Fetch pinned upstream and verify patch
+        run: |
+          git init "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --depth 1 https://github.com/ruven/iipsrv.git "$BASE"
+          git -C "$RUNNER_TEMP/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD)" = "$BASE"
+          git -C "$RUNNER_TEMP/upstream" apply --check "$GITHUB_WORKSPACE/adaptive-dct/adaptive-dct.patch"
+      - name: Build baseline, candidate, and unconditional ISLOW comparison
+        run: |
+          set -euxo pipefail
+          cp -a "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/base"
+          cp -a "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/candidate"
+          cp -a "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/accurate"
+          git -C "$RUNNER_TEMP/candidate" apply "$GITHUB_WORKSPACE/adaptive-dct/adaptive-dct.patch"
+          python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); s=p.read_text(); old="cinfo.dct_method = JDCT_FASTEST;"; assert s.count(old)==2; p.write_text(s.replace(old,"cinfo.dct_method = (Q >= 98) ? JDCT_ISLOW : JDCT_FASTEST;"))' "$RUNNER_TEMP/accurate/src/JPEGCompressor.cc"
+          for variant in base candidate accurate; do
+            cd "$RUNNER_TEMP/$variant"
+            sh autogen.sh
+            ./configure
+            make -j2
+            make check
+          done
+      - name: Selector gate, FastCGI matrix, correctness and paired benchmark
+        run: |
+          set -o pipefail
+          /usr/bin/python3 adaptive-dct/validation/gate_test.py --expect-accelerated 2>&1 | tee gate.log
+          /usr/bin/python3 diagnosis/pixels.py "$RUNNER_TEMP/base/src/iipsrv.fcgi" "$RUNNER_TEMP/candidate/src/iipsrv.fcgi" 2>&1 | tee validation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: adaptive-dct-pixel-evidence
+          path: |
+            gate.log
+            validation.log
+            adaptive-dct/validation/*.csv
+            adaptive-dct/validation/*.stderr
+          if-no-files-found: ignore
+          retention-days: 14

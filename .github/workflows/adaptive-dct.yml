@@ -2,6 +2,7 @@ name: Adaptive DCT research
 on:
   push:
     branches: [research/adaptive-dct-pr06]
+    paths: ['.github/workflows/adaptive-dct.yml', 'adaptive-dct/adaptive-dct.patch', 'adaptive-dct/src/**', 'adaptive-dct/validation/**']
   workflow_dispatch:
 permissions:
   contents: read
