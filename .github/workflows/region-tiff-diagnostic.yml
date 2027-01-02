@@ -1,0 +1,67 @@
+name: Region TIFF output diagnostic
+on:
+  push:
+    branches: [research/region-buffer-reuse-tiff-check]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BASE_SHA: 627145ddee7439f71a96e52de49210ac73eca005
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y autoconf automake libtool pkg-config libfcgi-dev libtiff-dev libpng-dev libjpeg-dev libwebp-dev libopenjp2-7-dev
+          python3 -m venv /tmp/iip-env
+          /tmp/iip-env/bin/pip install numpy tifffile Pillow imagecodecs
+          echo "/tmp/iip-env/bin" >> "$GITHUB_PATH"
+      - name: Exact baseline and candidate
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/iipreplay
+          git clone --quiet https://github.com/ruven/iipsrv.git /tmp/iip-base
+          git -C /tmp/iip-base checkout --detach "$BASE_SHA"
+          git -C /tmp/iip-base worktree add --detach /tmp/iip-candidate "$BASE_SHA"
+          git -C /tmp/iip-candidate apply --check "$GITHUB_WORKSPACE/region-buffer-reuse/patches/region-buffer-reuse.patch"
+          git -C /tmp/iip-candidate apply "$GITHUB_WORKSPACE/region-buffer-reuse/patches/region-buffer-reuse.patch"
+          git -C /tmp/iip-candidate diff --check
+          git -C /tmp/iip-candidate diff --stat
+          git -C /tmp/iip-candidate diff --name-only | tee /tmp/iipreplay/changed-files.txt
+          diff -u <(printf 'src/TileManager.cc\nsrc/TileManager.h\n') /tmp/iipreplay/changed-files.txt
+          { git -C /tmp/iip-base rev-parse HEAD; git -C /tmp/iip-candidate diff | sha256sum; uname -a; lscpu; gcc --version; dpkg-query -W 'libtiff*' 'libjpeg*' 'libwebp*' 'libopenjp2*'; } > /tmp/iipreplay/environment.txt
+      - name: Build both exact variants
+        run: |
+          set -euo pipefail
+          for variant in base candidate; do
+            tree="/tmp/iip-$variant"
+            if ! (cd "$tree" && ./autogen.sh && ./configure --disable-eigen --disable-libmemcached --disable-avif --disable-jxl && make -j2) > "/tmp/iipreplay/$variant-build.log" 2>&1; then
+              tail -80 "/tmp/iipreplay/$variant-build.log"
+              exit 1
+            fi
+          done
+      - name: Synthetic fixture preparation
+        run: python region-buffer-reuse/tests/replay.py prepare --work /tmp/iipreplay
+      - name: TIFF structural A/A and A/B verification
+        env:
+          IIP_TEST_WORK: /tmp/iipreplay
+          IIP_BASE_EXE: /tmp/iip-base/src/iipsrv.fcgi
+          IIP_CAND_EXE: /tmp/iip-candidate/src/iipsrv.fcgi
+        run: |
+          set -euo pipefail
+          python region-buffer-reuse/tests/tiff_structure_check.py | tee /tmp/iipreplay/tiff-structure-summary.txt
+      - name: Save diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiff-structure-evidence
+          path: |
+            /tmp/iipreplay/*.txt
+            /tmp/iipreplay/*.json
+            /tmp/iipreplay/*-build.log
+          retention-days: 14
