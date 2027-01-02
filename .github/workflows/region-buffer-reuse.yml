@@ -44,11 +44,15 @@ jobs:
             (cd "$tree" && ./autogen.sh && ./configure --disable-eigen --disable-libmemcached --disable-avif --disable-jxl && make -j2) > "/tmp/iipreplay/$variant-build.log" 2>&1
             status=$?
             if [ "$status" -ne 0 ]; then tail -100 "/tmp/iipreplay/$variant-build.log"; exit "$status"; fi
-            (cd "$tree" && make -j2 check) > "/tmp/iipreplay/$variant-native.log" 2>&1
-            status=$?
+            if (cd "$tree" && make -j2 check) > "/tmp/iipreplay/$variant-native.log" 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
             echo "$variant native exit: $status" | tee -a /tmp/iipreplay/native-status.txt
             tail -35 "/tmp/iipreplay/$variant-native.log"
             cp "$tree/tests/test-suite.log" "/tmp/iipreplay/$variant-test-suite.log" || true
+            cp "$tree/tests/test_reader_tiff.log" "/tmp/iipreplay/$variant-test-reader-tiff.log" || true
             if [ "$status" -ne 0 ]; then failed=1; fi
           done
           sha256sum /tmp/iip-{base,candidate}/src/iipsrv.fcgi > /tmp/iipreplay/binaries.txt
@@ -76,9 +80,11 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          python region-buffer-reuse/tests/summarize.py /tmp/iipreplay | tee /tmp/iipreplay/summary.txt
-          python region-buffer-reuse/tests/check_results.py /tmp/iipreplay | tee -a /tmp/iipreplay/summary.txt
-          test "$(cat /tmp/iipreplay/native-failed.txt)" = 0
+          if ! python region-buffer-reuse/tests/summarize.py /tmp/iipreplay | tee /tmp/iipreplay/summary.txt; then echo "Summary incomplete" | tee -a /tmp/iipreplay/summary.txt; fi
+          result=0
+          python region-buffer-reuse/tests/check_results.py /tmp/iipreplay | tee -a /tmp/iipreplay/summary.txt || result=1
+          if [ ! -f /tmp/iipreplay/native-failed.txt ] || [ "$(cat /tmp/iipreplay/native-failed.txt)" != 0 ]; then echo "Native suite incomplete or failed; inspect A/B logs" | tee -a /tmp/iipreplay/summary.txt; result=1; fi
+          exit "$result"
       - name: Retain logs and measured data
         uses: actions/upload-artifact@v4
         if: always()

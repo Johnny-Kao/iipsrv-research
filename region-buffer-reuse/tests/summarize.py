@@ -9,7 +9,8 @@ def read_csv(kind,v):
     keys=['bpc','ch','fmt','cache','workload','rep'] if kind=='region' else ['codec','cache','case','rep']
     return {tuple(x[k] for k in keys):x for x in rows}
 def delta(rows,a,b,metric):
-    return round(statistics.median((float(b[k][metric])/float(a[k][metric])-1)*100 for k in rows if float(a[k][metric])>0),2)
+    values=[(float(b[k][metric])/float(a[k][metric])-1)*100 for k in rows if float(a[k][metric])>0]
+    return round(statistics.median(values),2) if values else "NOT TESTED"
 for kind in ['region','pipeline']:
     a,b,c=[read_csv(kind,v) for v in ['base','candidate','control']]
     k=a.keys()&b.keys();print(kind,'rows',len(a),len(b),len(c),'paired',len(k),'digest/cache/sample mismatches',sum(any(a[i][z]!=b[i][z] for z in ['hash','cache_n','cache_mb','sample']) for i in k))
