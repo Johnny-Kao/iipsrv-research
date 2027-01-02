@@ -1,0 +1,100 @@
+diff --git a/src/TileManager.cc b/src/TileManager.cc
+index 72bc8e9..219e159 100644
+--- a/src/TileManager.cc
++++ b/src/TileManager.cc
+@@ -101,6 +101,10 @@ RawTile TileManager::getNewTile( int resolution, int tile, int xangle, int yangl
+
+
+ RawTile TileManager::getTile( int resolution, int tile, int xangle, int yangle, int layers, ImageEncoding ctype ){
++  return getTileInternal( resolution, tile, xangle, yangle, layers, ctype, NULL );
++}
++
++RawTile TileManager::getTileInternal( int resolution, int tile, int xangle, int yangle, int layers, ImageEncoding ctype, const RawTile** cached ){
+
+   RawTile* rawtile = NULL;
+   string tileCompression;
+@@ -246,6 +250,11 @@ RawTile TileManager::getTile( int resolution, int tile, int xangle, int yangle,
+   if( loglevel >= 3 ) *logfile << "TileManager :: Total tile access time: "
+ 			       << tile_timer.getTime() << " microseconds" << endl;
+
++  if( cached && ctype == ImageEncoding::RAW && rawtile->data && rawtile->dataLength ){
++    *cached = rawtile;
++    return RawTile();
++  }
++
+   return RawTile( *rawtile );
+
+ }
+@@ -334,7 +343,10 @@ RawTile TileManager::getRegion( unsigned int res, int seq, int ang, int layers,
+       if( loglevel >= 3 ) tile_timer.start();
+
+       // Get a raw tile
+-      RawTile rawtile = this->getTile( res, (i*ntlx) + j, seq, ang, layers, ImageEncoding::RAW );
++      const RawTile* cached = NULL;
++      RawTile owned = this->getTileInternal( res, (i*ntlx) + j, seq, ang, layers, ImageEncoding::RAW, &cached );
++      // The cached tile is only used until the next cache operation.
++      const RawTile& rawtile = cached ? *cached : owned;
+
+       if( loglevel >= 5 ){
+ 	*logfile << "TileManager getRegion :: Tile access time " << tile_timer.getTime() << " microseconds for tile "
+@@ -351,6 +363,20 @@ RawTile TileManager::getRegion( unsigned int res, int seq, int ang, int layers,
+ 	region.sampleType = rawtile.sampleType;
+ 	if( region.bpc == 1 ) region.bpc = 8;   // Assume 1 bit data has been unpacked to 8 bits per channel
+
++	// Reuse an owned tile when it is exactly the requested region.
++	// Keep the region metadata, and never transfer a cached buffer.
++	if( !cached && endx-startx == 1 && endy-starty == 1 && !xoffset && !yoffset &&
++	    width == owned.width && height == owned.height && owned.data && owned.memoryManaged &&
++	    owned.compressionType == ImageEncoding::RAW && owned.channels > 0 &&
++	    owned.bpc == region.bpc && (region.bpc == 8 || region.bpc == 16 || region.bpc == 32) &&
++	    owned.dataLength == owned.capacity &&
++	    (uint64_t)owned.dataLength == (uint64_t)width * height * region.channels * (region.bpc/8) ){
++	  region.data = owned.data;
++	  region.dataLength = region.capacity = owned.dataLength;
++	  owned.data = NULL;
++	  return region;
++	}
++
+ 	// Allocate appropriate storage for our output
+ 	region.allocate();
+
+@@ -446,22 +472,22 @@ RawTile TileManager::getRegion( unsigned int res, int seq, int ang, int layers,
+
+ 	// Simply copy the line of data across
+ 	if( region.bpc == 8 ){
+-	  unsigned char* ptr = (unsigned char*) rawtile.data;
++	  const unsigned char* ptr = (const unsigned char*) rawtile.data;
+ 	  unsigned char* buf = (unsigned char*) region.data;
+ 	  memcpy( &buf[buffer_index], &ptr[inx], (size_t)dst_tile_width*region.channels );
+ 	}
+ 	else if( region.bpc ==  16 ){
+-	  unsigned short* ptr = (unsigned short*) rawtile.data;
++	  const unsigned short* ptr = (const unsigned short*) rawtile.data;
+ 	  unsigned short* buf = (unsigned short*) region.data;
+ 	  memcpy( &buf[buffer_index], &ptr[inx], (size_t)dst_tile_width*region.channels*2 );
+ 	}
+ 	else if( region.bpc == 32 && region.sampleType == SampleType::FIXEDPOINT ){
+-	  unsigned int* ptr = (unsigned int*) rawtile.data;
++	  const unsigned int* ptr = (const unsigned int*) rawtile.data;
+ 	  unsigned int* buf = (unsigned int*) region.data;
+ 	  memcpy( &buf[buffer_index], &ptr[inx], (size_t)dst_tile_width*region.channels*4 );
+ 	}
+ 	else if( region.bpc == 32 && region.sampleType == SampleType::FLOATINGPOINT ){
+-	  float* ptr = (float*) rawtile.data;
++	  const float* ptr = (const float*) rawtile.data;
+ 	  float* buf = (float*) region.data;
+ 	  memcpy( &buf[buffer_index], &ptr[inx], (size_t)dst_tile_width*region.channels*4 );
+ 	}
+diff --git a/src/TileManager.h b/src/TileManager.h
+index b2bd240..587bded 100644
+--- a/src/TileManager.h
++++ b/src/TileManager.h
+@@ -74,6 +74,8 @@ class TileManager{
+    */
+   RawTile getNewTile( int resolution, int tile, int xangle, int yangle, int layers, ImageEncoding e );
+
++  RawTile getTileInternal( int resolution, int tile, int xangle, int yangle, int layers, ImageEncoding ctype, const RawTile** cached );
++
+
+  public:
+
